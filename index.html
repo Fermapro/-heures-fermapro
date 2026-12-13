@@ -138,61 +138,201 @@ function lss(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){}}
 // Versions chiffrées pour les données sensibles (heures, employés)
 async function lsgS(k){return await lsgDec(k)||lsg(k);}
 async function lssS(k,v){await lssEnc(k,v);}
-// ── Indicateur connexion ──────────────────────────────────────────────────────
-const GS_READY = SCRIPT_URL && SCRIPT_URL !== "VOTRE_APPS_SCRIPT_URL";
+// <<SYNC-START>>
+// ════════════════════════════════════════════════════════════════════
+// SYNCHRONISATION FIABLE (v4)
+//  - Les saisies sont fusionnées PAR LE SERVEUR, sous verrou (action "upsert")
+//  - Une saisie reste dans une file persistante tant que le serveur n'a pas confirmé
+//  - "Enregistré" n'est affiché qu'après la confirmation du serveur
+//  - Aucune écriture ne remplace plus un mois entier par une version locale
+//  - Une lecture refusée ou impossible est signalée (bandeau), jamais prise pour un mois vide
+// ════════════════════════════════════════════════════════════════════
+const ENTRY_KEY_RE=/^fp:[^:]+(?::[^:]+)?:\d{4}-\d{2}$/;
+function isEntryKey(k){return ENTRY_KEY_RE.test(String(k||""));}
 
-// ── Lecture depuis Apps Script (#1 — POST pour éviter secret dans URL) ────────
-async function sg(k){
-  if(GS_READY){
+// La version la plus récente (updatedAt) gagne, saisie par saisie.
+// À égalité, une suppression l'emporte.
+function mergeEntries(a,b){
+  const m=new Map();
+  (a||[]).forEach(e=>{if(e&&e.id)m.set(e.id,e);});
+  (b||[]).forEach(e=>{
+    if(!e||!e.id)return;
+    const o=m.get(e.id);
+    if(!o){m.set(e.id,e);return;}
+    const ou=o.updatedAt||0,eu=e.updatedAt||0;
+    if(eu>ou)m.set(e.id,e);
+    else if(eu===ou&&e.deleted&&!o.deleted)m.set(e.id,e);
+  });
+  return [...m.values()].sort((x,y)=>(x.date||x.dateStart||"").localeCompare(y.date||y.dateStart||""));
+}
+
+// Bandeau "données du téléphone" quand le serveur n'a pas pu répondre
+function setStale(v){
+  try{
+    if(window.__fpStale!==v){window.__fpStale=v;window.dispatchEvent(new Event("fp-stale"));}
+  }catch(e){}
+}
+const fpSleep=ms=>new Promise(r=>setTimeout(r,ms));
+
+// Appel serveur avec nouvelle tentative si "trop de requêtes", verrou occupé ou coupure réseau
+async function callApi(body,opts){
+  const timeout=(opts&&opts.timeout)||10000;
+  const tries=(opts&&opts.tries)||3;
+  let lastErr=null;
+  for(let i=0;i<tries;i++){
+    const ctrl=new AbortController();
+    const tid=setTimeout(()=>ctrl.abort(),timeout);
     try{
-      const ctrl=new AbortController();
-      const tid=setTimeout(()=>ctrl.abort(),8000);
-      // #1 — Lecture via POST (secret dans le body, pas dans l'URL)
       const r=await fetch(SCRIPT_URL,{
         method:"POST",
         headers:{"Content-Type":"text/plain"},
-        body:JSON.stringify({secret:SECRET,action:"get",key:k}),
+        body:JSON.stringify({secret:SECRET,...body}),
         redirect:"follow",
         signal:ctrl.signal
       });
-      clearTimeout(tid);
       const j=await r.json();
-      if(j.ok && j.data!==null){
-        lss(k,j.data);
-        return j.data;
+      clearTimeout(tid);
+      if(j&&j.ok===false&&/Trop de requ|lock|verrou|busy/i.test(String(j.error||""))&&i<tries-1){
+        await fpSleep(1200*(i+1));continue;
       }
-    }catch(e){console.warn("sg POST error, using local cache",e);}
+      return j;
+    }catch(e){
+      clearTimeout(tid);lastErr=e;
+      if(i<tries-1)await fpSleep(700*(i+1));
+    }
   }
-  return lsg(k);
+  throw lastErr||new Error("réseau indisponible");
 }
 
-// ── Écriture vers Apps Script — version fiable avec confirmation ──────────────
+// ── File d'attente persistante ───────────────────────────────────────
+// Chaque élément : {key,value,op,ts,attempts}. op="upsert" (saisies, fusion serveur)
+// ou "set" (réglages complets : salariés, journal). Jamais d'expiration, jamais d'abandon.
+const RETRY_KEY="fp:retry_queue";
+function qGet(){const q=lsg(RETRY_KEY);return Array.isArray(q)?q:[];}
+function qSet(q){lss(RETRY_KEY,q);}
+function normOp(it){return it.op||(isEntryKey(it.key)&&Array.isArray(it.value)?"upsert":"set");}
+function retryQueueAdd(key,value,op){
+  op=op||(isEntryKey(key)&&Array.isArray(value)?"upsert":"set");
+  const q=qGet();
+  const i=q.findIndex(x=>x.key===key&&normOp(x)===op);
+  if(i>=0){
+    q[i].value=op==="upsert"?mergeEntries(q[i].value,value):value;
+    q[i].op=op;
+  }else{
+    q.push({key,value,op,ts:Date.now(),attempts:0});
+  }
+  qSet(q);
+}
+function hasPending(key,op){return qGet().some(x=>x.key===key&&(!op||normOp(x)===op));}
+// Ce que l'utilisateur a saisi mais que le serveur n'a pas encore confirmé
+function withPending(k,list){
+  let out=list;
+  qGet().forEach(it=>{
+    if(it.key===k&&normOp(it)==="upsert"&&Array.isArray(it.value))out=mergeEntries(out,it.value);
+  });
+  return out;
+}
+
+let _flushP=null;
+function retryQueueFlush(){
+  if(!GS_READY)return Promise.resolve();
+  if(_flushP)return _flushP;
+  _flushP=_flushOnce().finally(()=>{_flushP=null;});
+  return _flushP;
+}
+async function _flushOnce(){
+  if(typeof navigator!=="undefined"&&navigator.onLine===false)return;
+  const snapshot=qGet();
+  for(const item of snapshot){
+    const op=normOp(item);
+    const sent=item.value;
+    try{
+      const j=op==="upsert"
+        ?await callApi({action:"upsert",key:item.key,entries:sent},{timeout:10000,tries:2})
+        :await callApi({action:"set",key:item.key,value:sent},{timeout:12000,tries:2});
+      if(j&&j.ok){
+        // Retirer de la file ce que le serveur vient de confirmer (garder ce qui a changé entre-temps)
+        const cur=qGet();
+        const idx=cur.findIndex(x=>x.key===item.key&&normOp(x)===op);
+        if(idx>=0){
+          if(op==="upsert"){
+            const sentTs=new Map(sent.map(e=>[e.id,e.updatedAt||0]));
+            const rest=cur[idx].value.filter(e=>!sentTs.has(e.id)||(e.updatedAt||0)>sentTs.get(e.id));
+            if(rest.length)cur[idx].value=rest;else cur.splice(idx,1);
+          }else if(JSON.stringify(cur[idx].value)===JSON.stringify(sent)){
+            cur.splice(idx,1);
+          }
+          qSet(cur);
+        }
+        if(op==="upsert"&&Array.isArray(j.data))lss(item.key,withPending(item.key,j.data));
+      }else{
+        const cur=qGet();
+        const idx=cur.findIndex(x=>x.key===item.key&&normOp(x)===op);
+        if(idx>=0){cur[idx].attempts=(cur[idx].attempts||0)+1;cur[idx].lastError=String((j&&j.error)||"refus serveur").slice(0,120);qSet(cur);}
+        console.warn(`❌ Envoi refusé : ${item.key}`,j&&j.error);
+      }
+    }catch(e){
+      const cur=qGet();
+      const idx=cur.findIndex(x=>x.key===item.key&&normOp(x)===op);
+      if(idx>=0){cur[idx].attempts=(cur[idx].attempts||0)+1;cur[idx].lastError=String(e&&e.message||e).slice(0,120);qSet(cur);}
+      console.warn(`❌ Envoi échoué : ${item.key}`,e);
+    }
+  }
+}
+// Renvoi automatique : retour du réseau, retour sur l'app, et toutes les 30 s s'il reste des envois
+try{
+  window.addEventListener("online",()=>{retryQueueFlush().catch(()=>{});});
+  document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")retryQueueFlush().catch(()=>{});});
+  setInterval(()=>{if(qGet().length)retryQueueFlush().catch(()=>{});},30000);
+}catch(e){}
+
+// ── Indicateur connexion ──────────────────────────────────────────────────────
+const GS_READY = SCRIPT_URL && SCRIPT_URL !== "VOTRE_APPS_SCRIPT_URL";
+
+// ── Lecture ───────────────────────────────────────────────────────────────────
+// Renvoie les données du serveur, complétées par les saisies pas encore confirmées.
+// Si le serveur ne répond pas : données du téléphone + bandeau d'alerte (window.__fpStale).
+async function sg(k){
+  const local=()=>{const l=lsg(k);return(isEntryKey(k)&&Array.isArray(l))?withPending(k,l):l;};
+  if(GS_READY){
+    try{
+      const j=await callApi({action:"get",key:k},{timeout:9000,tries:3});
+      if(j&&j.ok){
+        setStale(false);
+        if(j.data!==null&&j.data!==undefined){
+          const d=(isEntryKey(k)&&Array.isArray(j.data))?withPending(k,j.data):j.data;
+          lss(k,d);
+          return d;
+        }
+        return local();
+      }
+      setStale(true);
+      console.warn("sg refusé, données locales :",k,j&&j.error);
+    }catch(e){
+      setStale(true);
+      console.warn("sg erreur réseau, données locales :",k,e&&e.message);
+    }
+  }
+  return local();
+}
+
+// ── Écriture complète d'une valeur (réglages : salariés, journal, restauration) ─
 async function ss(k,v){
   lss(k,v); // localStorage IMMÉDIAT
   if(!GS_READY)return false;
   try{
-    const ctrl=new AbortController();
-    const tid=setTimeout(()=>ctrl.abort(),12000);
-    const r=await fetch(SCRIPT_URL,{
-      method:"POST",
-      headers:{"Content-Type":"text/plain"},
-      body:JSON.stringify({secret:SECRET,action:"set",key:k,value:v}),
-      redirect:"follow",
-      signal:ctrl.signal
-    });
-    clearTimeout(tid);
-    const j=await r.json();
-    if(j.ok){
-      console.log(`✅ Sheets sync OK: ${k}`);
+    const j=await callApi({action:"set",key:k,value:v},{timeout:12000,tries:2});
+    if(j&&j.ok){
+      const q=qGet().filter(x=>!(x.key===k&&normOp(x)==="set"));
+      qSet(q);
       return true;
-    } else {
-      console.warn(`❌ Sheets sync erreur: ${k}`,j.error);
-      retryQueueAdd(k,v);
-      return false;
     }
+    console.warn(`❌ Sheets sync erreur: ${k}`,j&&j.error);
+    retryQueueAdd(k,v,"set");
+    return false;
   }catch(e){
-    console.warn(`❌ Sheets sync échoué: ${k}`,e.message);
-    retryQueueAdd(k,v);
+    console.warn(`❌ Sheets sync échoué: ${k}`,e&&e.message);
+    retryQueueAdd(k,v,"set");
     return false;
   }
 }
@@ -203,132 +343,24 @@ const FB_READY=GS_READY;
 const FS_BASE=null;
 
 // ════════════════════════════════════════════════════════════════════
-// R4 — QUEUE DE RETRY PERSISTANTE
-// Les writes échoués sont stockés dans localStorage et réessayés
-// au prochain chargement de l'app (max 50 entrées, expiration 24h)
-// ════════════════════════════════════════════════════════════════════
-const RETRY_KEY="fp:retry_queue";
-const RETRY_MAX=50;
-const RETRY_TTL=86400000; // 24h en ms
-
-function retryQueueAdd(key,value){
-  if(!GS_READY)return;
-  try{
-    const q=lsg(RETRY_KEY)||[];
-    const entry={key,value,ts:Date.now(),attempts:0};
-    // Dédupliquer : remplacer si même clé déjà en queue
-    const filtered=q.filter(e=>e.key!==key);
-    const next=[entry,...filtered].slice(0,RETRY_MAX);
-    lss(RETRY_KEY,next);
-    console.warn(`⚠️ Write échoué mis en queue : ${key} (${next.length} en attente)`);
-  }catch(e){}
-}
-
-async function retryQueueFlush(){
-  if(!GS_READY)return;
-  const q=lsg(RETRY_KEY)||[];
-  if(!q.length)return;
-  const now=Date.now();
-  const valid=q.filter(e=>now-e.ts<RETRY_TTL);
-  if(!valid.length){lss(RETRY_KEY,[]);return;}
-  const failed=[];
-  for(const item of valid){
-    try{
-      const r=await fetch(SCRIPT_URL,{
-        method:"POST",headers:{"Content-Type":"text/plain"},
-        body:JSON.stringify({secret:SECRET,action:"set",key:item.key,value:item.value}),
-        redirect:"follow"
-      });
-      const j=await r.json();
-      if(!j.ok)throw new Error(j.error);
-      console.log(`✅ Retry réussi : ${item.key}`);
-    }catch(e){
-      console.warn(`❌ Retry échoué : ${item.key}`,e);
-      failed.push({...item,attempts:(item.attempts||0)+1});
-    }
-  }
-  lss(RETRY_KEY,failed.filter(e=>e.attempts<5)); // abandon après 5 tentatives
-  if(failed.length===0&&valid.length>0)
-    console.log(`✅ Queue retry vidée (${valid.length} write(s) synchronisé(s))`);
-}
-
-// ════════════════════════════════════════════════════════════════════
-// R3 — SAFESAVE avec merge par TIMESTAMP (updatedAt)
-// Résolution de conflits : version la plus récente gagne
-// Tombstones : les entrées supprimées sont marquées deleted:true
-//   → propagation fiable des suppressions entre appareils
+// ENREGISTREMENT DES SAISIES (heures, absences, commissions, primes)
+// Envoie les saisies au serveur qui les FUSIONNE (la plus récente gagne, une par une).
+// Retourne true UNIQUEMENT si le serveur a confirmé. Sinon la saisie reste
+// dans la file d'attente et repart toute seule.
+// Suppression = saisie marquée deleted:true avec un updatedAt neuf.
 // ════════════════════════════════════════════════════════════════════
 async function safeSave(key,newEntries,onSyncError){
-  lss(key,newEntries); // localStorage immédiat
-  if(!GS_READY){retryQueueAdd(key,newEntries);return false;}
-  try{
-    // Lire Sheets
-    const r1=await fetch(SCRIPT_URL,{
-      method:"POST",headers:{"Content-Type":"text/plain"},
-      body:JSON.stringify({secret:SECRET,action:"get",key}),
-      redirect:"follow"
-    });
-    const j=await r1.json();
-    const remote=(j.ok&&Array.isArray(j.data))?j.data:[];
-
-    // Merge : local gagne sur les entrées modifiées récemment (< 60s)
-    // Sheets gagne sur tout le reste (source de vérité)
-    const remoteMap=new Map(remote.map(e=>[e.id,e]));
-    const localMap=new Map(newEntries.map(e=>[e.id,e]));
-    const allIds=new Set([...remoteMap.keys(),...localMap.keys()]);
-    const now60s=Date.now()-60000;
-
-    const merged=[];
-    allIds.forEach(id=>{
-      const loc=localMap.get(id);
-      const rem=remoteMap.get(id);
-      if(loc&&rem){
-        const locTs=loc.updatedAt||0;
-        // Local gagne si : modif fraîche (< 60s) OU tombstone (suppression)
-        if((locTs>now60s)||loc.deleted) merged.push(loc);
-        else merged.push(rem);
-      } else if(loc){
-        merged.push(loc); // nouvelle entrée locale
-      } else if(rem&&!localMap.has(rem.id)){
-        // Entrée Sheets absente du local → la conserver SAUF si elle a été supprimée localement
-        // On vérifie que ce n'est pas une entrée qu'on vient de supprimer
-        const wasDeleted=newEntries.find(e=>e.id===rem.id&&e.deleted);
-        if(!wasDeleted) merged.push(rem);
-      }
-    });
-
-    const now=Date.now();
-    const TTL_DELETED=7*86400000;
-    const final=merged
-      .filter(e=>!e.deleted||(now-(e.deletedAt||0)<TTL_DELETED))
-      .sort((a,b)=>(a.date||a.dateStart||"").localeCompare(b.date||b.dateStart||""));
-
-    lss(key,final);
-
-    // Écriture vers Sheets — awaitable pour confirmer
-    const r2=await fetch(SCRIPT_URL,{
-      method:"POST",headers:{"Content-Type":"text/plain"},
-      body:JSON.stringify({secret:SECRET,action:"set",key,value:final}),redirect:"follow"
-    });
-    const j2=await r2.json();
-    if(!j2.ok){
-      retryQueueAdd(key,final);
-      if(onSyncError)onSyncError();
-      return false;
-    }
-    return true;
-  }catch(e){
-    console.warn("safeSave error",e);
-    retryQueueAdd(key,newEntries);
-    if(onSyncError)onSyncError();
-    // Fallback : écriture directe sans merge
-    fetch(SCRIPT_URL,{
-      method:"POST",headers:{"Content-Type":"text/plain"},
-      body:JSON.stringify({secret:SECRET,action:"set",key,value:newEntries}),redirect:"follow"
-    }).catch(()=>{});
-    return false;
+  lss(key,mergeEntries(lsg(key)||[],newEntries)); // affichage local immédiat
+  retryQueueAdd(key,newEntries,"upsert");
+  if(!GS_READY){if(onSyncError)onSyncError();return false;}
+  for(let i=0;i<3&&hasPending(key,"upsert");i++){
+    await retryQueueFlush();
   }
+  const ok=!hasPending(key,"upsert");
+  if(!ok&&onSyncError)onSyncError();
+  return ok;
 }
+// <<SYNC-END>>
 
 // ── adminLog — journalisation des actions admin (F3) ─────────────────────────
 async function adminLog(action,detail){
@@ -1420,20 +1452,22 @@ function EmpDash({employee,employees,onLogout,onEmpUpdate}){
 
   async function saveCommission(form){
     const entry={id:uuid("com"),empId:employee.id,ym,...form,updatedAt:Date.now(),createdAt:Date.now()};
-    const next=[...commissions,entry];
-    await ss(commKey,next);
+    setSyncError(false);
+    await safeSave(commKey,[entry],()=>setSyncError(true));
     // Sync aussi dans fp:primes pour que l'admin voie les commissions
     const primeKey=`fp:primes:${ym}`;
-    const existingPrimes=await sg(primeKey)||[];
-    await ss(primeKey,[...existingPrimes,{...entry,type:"commission",source:"auto"}]);
-    setCommissions(next);
+    await safeSave(primeKey,[{...entry,type:"commission",source:"auto"}],()=>setSyncError(true));
+    setCommissions([...commissions,entry]);
     setMode(null);
   }
   async function delCommission(id){
     if(!window.confirm("Supprimer cette commission ?"))return;
-    const next=commissions.filter(c=>c.id!==id);
-    await ss(commKey,next);
-    setCommissions(next);
+    const target=commissions.find(c=>c.id===id);
+    if(!target)return;
+    const now=Date.now();
+    setSyncError(false);
+    setCommissions(commissions.filter(c=>c.id!==id));
+    await safeSave(commKey,[{...target,deleted:true,deletedAt:now,updatedAt:now}],()=>setSyncError(true));
   }
   async function save(form){
     setSaving(true);setSyncError(false);
@@ -2139,9 +2173,9 @@ function PrimesPanel({employees,ym}){
       createdAt:Date.now(),
       updatedAt:Date.now()
     };
-    const next=[...primes,entry];
-    await ss(key,next);
-    setPrimes(next);
+    const okP=await safeSave(key,[entry],()=>{});
+    setPrimes([...primes,entry]);
+    if(!okP)setErr("Enregistré sur cet appareil, envoi au serveur en attente (il repartira tout seul).");
     setForm({empId:"",type:"commission",amount:"",note:""});
     adminLog("PRIME_AJOUT",`${employees.find(e=>e.id===form.empId)?.name||form.empId} — ${pt(form.type).label} ${form.amount}€`);
     setSaving(false);
@@ -2149,9 +2183,12 @@ function PrimesPanel({employees,ym}){
 
   async function delPrime(id){
     if(!window.confirm("Supprimer cette ligne ?"))return;
-    const next=primes.filter(p=>p.id!==id);
-    await ss(key,next);
-    setPrimes(next);
+    const target=primes.find(p=>p.id===id);
+    if(!target)return;
+    const nowD=Date.now();
+    setPrimes(primes.filter(p=>p.id!==id));
+    const okD=await safeSave(key,[{...target,deleted:true,deletedAt:nowD,updatedAt:nowD}],()=>{});
+    if(!okD)setErr("Suppression gardée sur cet appareil, envoi au serveur en attente.");
     adminLog("PRIME_SUPPRESSION",`Prime ${id} supprimée`);
   }
 
@@ -2326,19 +2363,14 @@ function AdminDash({employees:initEmp,onLogout,onEmpChange}){
     if(!GS_READY){alert("Sheets non connecté.");return;}
     if(!window.confirm("Forcer la synchronisation de TOUTES les données locales vers Google Sheets ?\n\nCela enverra les données de cet appareil vers Sheets et les rendra visibles sur tous les appareils."))return;
     setSyncing(true);
-    const keys=Object.keys(localStorage).filter(k=>k.startsWith("fp:"));
+    const keys=Object.keys(localStorage).filter(k=>k.startsWith("fp:")&&isEntryKey(k));
     let ok=0,errors=0;
     for(const key of keys){
       try{
         const value=lsg(key);
-        if(value===null)continue;
-        const r=await fetch(SCRIPT_URL,{
-          method:"POST",headers:{"Content-Type":"text/plain"},
-          body:JSON.stringify({secret:SECRET,action:"set",key,value}),
-          redirect:"follow"
-        });
-        const j=await r.json();
-        if(j.ok)ok++;else errors++;
+        if(!Array.isArray(value)||!value.length)continue;
+        const j=await callApi({action:"upsert",key,entries:value},{timeout:12000,tries:2});
+        if(j&&j.ok)ok++;else errors++;
       }catch(e){errors++;}
     }
     setSyncing(false);
@@ -2822,6 +2854,17 @@ function AdminDash({employees:initEmp,onLogout,onEmpChange}){
 // Constante : 30 minutes d'inactivité → déconnexion automatique
 const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
 
+function StaleBanner(){
+  const[stale,setStale2]=useState(!!window.__fpStale);
+  useEffect(()=>{
+    const h=()=>setStale2(!!window.__fpStale);
+    window.addEventListener("fp-stale",h);
+    return()=>window.removeEventListener("fp-stale",h);
+  },[]);
+  if(!stale)return null;
+  return <div onClick={()=>retryQueueFlush().catch(()=>{})} style={{position:"fixed",top:0,left:0,right:0,zIndex:99999,background:"#C53030",color:"#fff",fontSize:12,fontWeight:700,padding:"8px 12px",textAlign:"center",cursor:"pointer"}}>⚠️ Pas de connexion au serveur : vous voyez les données de ce téléphone. Vos saisies sont gardées et partiront toutes seules.</div>;
+}
+
 function App(){
   const[view,setView]=useState("loading");
   const[employee,setEmployee]=useState(null);
@@ -2872,7 +2915,7 @@ function App(){
         lss("fp:employees", data);
       } else {
         setEmployees(INIT_EMP);
-        ss("fp:employees", INIT_EMP);
+        if(!window.__fpStale) ss("fp:employees", INIT_EMP); // jamais si le serveur n'a pas répondu
       }
       setView("landing");
     }).catch(()=>{
@@ -2914,7 +2957,7 @@ function App(){
   return null;
 }
 
-ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+ReactDOM.createRoot(document.getElementById("root")).render(<><StaleBanner/><App/></>);
 </script>
 </body>
 </html>
