@@ -3,8 +3,8 @@
 // #8 — Cache des assets CDN + mode offline partiel
 // ═══════════════════════════════════════════════════════════════
 
-const CACHE_NAME   = "fermapro-v2";
-const CACHE_STATIC = "fermapro-static-v2";
+const CACHE_NAME   = "fermapro-v3";
+const CACHE_STATIC = "fermapro-static-v3";
 
 // Assets CDN à mettre en cache
 const CDN_ASSETS = [
